@@ -75,6 +75,28 @@ async def api_box_cross(request: Request, box_code: str) -> dict[str, Any]:
     }
 
 
+@get("/api/loggers/box/{box_code:str}")
+async def api_logger_bind_view(request: Request, box_code: str) -> dict[str, Any]:
+    """绑箱详情：有效集合与废止留痕分列，不并列新旧两只。"""
+    _user(request)
+    return logger_svc.bind_view(box_code)
+
+
+@post("/api/loggers/rebind")
+async def api_logger_rebind(request: Request, data: dict[str, Any]) -> dict[str, Any]:
+    """复绑写口：废旧+新绑同一事务；旧仪退有效并留废止原因。"""
+    u = _require_write(request)
+    try:
+        return logger_svc.rebind(
+            str(data.get("box_code") or ""),
+            str(data.get("logger_no") or ""),
+            u["username"],
+            (str(data.get("void_reason") or "") or None),
+        )
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e)) from e
+
+
 @get("/api/linkage/overview")
 async def api_linkage_overview(request: Request) -> dict[str, Any]:
     _user(request)
@@ -174,6 +196,8 @@ API_HANDLERS: list[Any] = [
     api_login,
     api_logout,
     api_box_cross,
+    api_logger_bind_view,
+    api_logger_rebind,
     api_linkage_overview,
     api_policy,
     api_health,

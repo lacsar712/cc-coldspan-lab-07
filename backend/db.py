@@ -9,8 +9,13 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Iterator
 
-DATA_DIR = Path(os.environ.get("COLDSPAN_DATA", "/data"))
-DB_PATH = DATA_DIR / "coldspan.sqlite3"
+def data_dir() -> Path:
+    """库目录按调用时环境解析，便于测试隔离与容器内改挂载。"""
+    return Path(os.environ.get("COLDSPAN_DATA", "/data"))
+
+
+def db_path() -> Path:
+    return data_dir() / "coldspan.sqlite3"
 
 SCHEMA_SQL = """
 CREATE TABLE IF NOT EXISTS lane_zone (
@@ -44,10 +49,12 @@ CREATE TABLE IF NOT EXISTS logger_bind (
     status TEXT NOT NULL DEFAULT '有效',
     bound_at TEXT NOT NULL,
     unbound_at TEXT,
+    void_reason TEXT,
     actor TEXT NOT NULL,
     created_at TEXT NOT NULL,
     updated_at TEXT NOT NULL
 );
+
 
 CREATE TABLE IF NOT EXISTS excursion (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -134,22 +141,78 @@ BUSINESS_TABLES = (
     "handoff_survey",
 )
 
+# 有效绑仪唯一性：偏索引只约束 status='有效' 的行；失效行保留历史、不参与。
+# 复绑在同一事务内“废旧+插新”，任何第二套并存都会被数据库拒回。
+LOGGER_ACTIVE_INDEXES = """
+CREATE UNIQUE INDEX IF NOT EXISTS ux_logger_bind_box_active
+    ON logger_bind(box_code) WHERE status = '有效';
+CREATE UNIQUE INDEX IF NOT EXISTS ux_logger_bind_logger_active
+    ON logger_bind(logger_no) WHERE status = '有效';
+"""
+
 
 def now_iso() -> str:
     return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
 
 
+def _column_names(conn: sqlite3.Connection, table: str) -> set[str]:
+    # 原生连接无 row_factory，按位置取 name
+    return {str(r[1]) for r in conn.execute(f"PRAGMA table_info({table})").fetchall()}
+
+
+_ENSURED: set[str] = set()
+
+
 def ensure_db() -> None:
-    DATA_DIR.mkdir(parents=True, exist_ok=True)
-    with sqlite3.connect(DB_PATH) as conn:
+    path_key = str(db_path())
+    if path_key in _ENSURED:
+        return
+    data_dir().mkdir(parents=True, exist_ok=True)
+    with sqlite3.connect(path_key, timeout=30) as conn:
         conn.executescript(SCHEMA_SQL)
+        # 旧库补列：void_reason 用于废旧键留痕
+        if "void_reason" not in _column_names(conn, "logger_bind"):
+            conn.execute("ALTER TABLE logger_bind ADD COLUMN void_reason TEXT")
+        # 旧库里可能已存在双有效行，先归档再建唯一索引，避免启动即崩
+        dup_box = conn.execute(
+            "SELECT box_code FROM logger_bind WHERE status='有效'"
+            " GROUP BY box_code HAVING COUNT(*) > 1"
+        ).fetchall()
+        for r in dup_box:
+            rows = conn.execute(
+                "SELECT id FROM logger_bind WHERE box_code=? AND status='有效' ORDER BY id DESC",
+                (r[0],),
+            ).fetchall()
+            for stale in rows[1:]:
+                conn.execute(
+                    "UPDATE logger_bind SET status='失效', unbound_at=?,"
+                    " void_reason=COALESCE(void_reason, '旧库双有效归档'), updated_at=? WHERE id=?",
+                    (now_iso(), now_iso(), stale[0]),
+                )
+        dup_logger = conn.execute(
+            "SELECT logger_no FROM logger_bind WHERE status='有效'"
+            " GROUP BY logger_no HAVING COUNT(*) > 1"
+        ).fetchall()
+        for r in dup_logger:
+            rows = conn.execute(
+                "SELECT id FROM logger_bind WHERE logger_no=? AND status='有效' ORDER BY id DESC",
+                (r[0],),
+            ).fetchall()
+            for stale in rows[1:]:
+                conn.execute(
+                    "UPDATE logger_bind SET status='失效', unbound_at=?,"
+                    " void_reason=COALESCE(void_reason, '旧库双有效归档'), updated_at=? WHERE id=?",
+                    (now_iso(), now_iso(), stale[0]),
+                )
+        conn.executescript(LOGGER_ACTIVE_INDEXES)
         conn.commit()
+    _ENSURED.add(path_key)
 
 
 @contextmanager
 def connect() -> Iterator[sqlite3.Connection]:
     ensure_db()
-    conn = sqlite3.connect(DB_PATH)
+    conn = sqlite3.connect(db_path(), timeout=30)
     conn.row_factory = sqlite3.Row
     try:
         yield conn
@@ -206,7 +269,7 @@ def fetch_by_box(table: str, box_code: str, limit: int = 20) -> list[dict[str, A
 
 def health_snapshot() -> dict[str, Any]:
     return {
-        "db_path": str(DB_PATH),
+        "db_path": str(db_path()),
         "counts": {t: count_table(t) for t in BUSINESS_TABLES},
         "audit": count_table("audit_trail"),
         "generated_at": now_iso(),

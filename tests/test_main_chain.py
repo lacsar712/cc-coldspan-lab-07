@@ -68,4 +68,4 @@ def test_handoff_not_ready_when_shadow(tmp_path, monkeypatch):
     ready = handoff_readiness("BOX-远航18")
     assert ready["ready"] is False
     health = health_snapshot()
-    assert health["counts"]["intake"] >= 1
+    assert health["counts"]["intake_lot"] >= 1

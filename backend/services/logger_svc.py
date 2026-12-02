@@ -4,6 +4,8 @@ from __future__ import annotations
 
 from typing import Any
 
+import sqlite3
+
 from db import audit, connect, now_iso
 
 
@@ -17,10 +19,139 @@ def list_items(limit: int = 200) -> list[dict[str, Any]]:
         return [_row(x) for x in cur.fetchall()]
 
 
+def active_bindings(box_code: str) -> list[dict[str, Any]]:
+    """箱的有效绑仪集合。按废旧键约束，至多一条。"""
+    with connect() as conn:
+        rows = conn.execute(
+            "SELECT * FROM logger_bind WHERE box_code=? AND status='有效' ORDER BY id DESC",
+            (box_code,),
+        ).fetchall()
+    return [_row(r) for r in rows]
+
+
+def bind_view(box_code: str) -> dict[str, Any]:
+    """绑箱详情读口：有效集合与废止留痕分列，不把旧仪并列成在用。"""
+    with connect() as conn:
+        active = conn.execute(
+            "SELECT * FROM logger_bind WHERE box_code=? AND status='有效' ORDER BY id DESC",
+            (box_code,),
+        ).fetchall()
+        voided = conn.execute(
+            "SELECT * FROM logger_bind WHERE box_code=? AND status='失效' ORDER BY id DESC",
+            (box_code,),
+        ).fetchall()
+    return {
+        "box_code": box_code,
+        "active": [_row(r) for r in active],
+        "voided": [_row(r) for r in voided],
+        "note": "只认有效集合；废止行保留原因与解绑时刻供对账。",
+    }
+
+
 def get_item(item_id: int) -> dict[str, Any] | None:
     with connect() as conn:
         r = conn.execute("SELECT * FROM logger_bind WHERE id=?", (item_id,)).fetchone()
         return _row(r) if r else None
+
+
+def _rollback_quietly(conn: Any) -> None:
+    try:
+        conn.execute("ROLLBACK")
+    except Exception:
+        pass
+
+
+def rebind(
+    box_code: str,
+    logger_no: str,
+    actor: str,
+    void_reason: str | None = None,
+) -> dict[str, Any]:
+    """复绑：同一事务内把本箱旧有效仪废止，再写入新仪。
+
+    唯一偏索引只允许每箱、每仪号各一条有效行，因此两台席同时复绑
+    同一仪号只可能有一套成功，另一套被 BEGIN IMMEDIATE 与唯一索引拒回。
+    """
+    box_code = (box_code or "").strip()
+    logger_no = (logger_no or "").strip()
+    if not box_code:
+        raise ValueError("box_code不能为空")
+    if not logger_no:
+        raise ValueError("logger_no不能为空")
+    if not actor:
+        raise ValueError("操作人不能为空")
+
+    ts = now_iso()
+    with connect() as conn:
+        conn.isolation_level = None  # 手动事务，显式 BEGIN IMMEDIATE 串行化写席
+        try:
+            conn.execute("BEGIN IMMEDIATE")
+            active = conn.execute(
+                "SELECT * FROM logger_bind WHERE status='有效' AND (box_code=? OR logger_no=?)",
+                (box_code, logger_no),
+            ).fetchall()
+            for r in active:
+                if r["box_code"] == box_code and r["logger_no"] == logger_no:
+                    raise ValueError(f"仪号 {logger_no} 已是箱 {box_code} 的有效绑仪，无需复绑")
+            for r in active:
+                if r["logger_no"] == logger_no:
+                    raise ValueError(
+                        f"仪号 {logger_no} 正在箱 {r['box_code']} 上有效，同一仪号不得双挂"
+                    )
+
+            olds = conn.execute(
+                "SELECT * FROM logger_bind WHERE box_code=? AND status='有效' ORDER BY id DESC",
+                (box_code,),
+            ).fetchall()
+            reason = (void_reason or "").strip() or f"复绑为新仪 {logger_no}，原有效绑仪废止"
+            voided_ids: list[int] = []
+            for r in olds:
+                conn.execute(
+                    "UPDATE logger_bind SET status='失效', unbound_at=?, void_reason=?, updated_at=?"
+                    " WHERE id=?",
+                    (ts, reason, ts, r["id"]),
+                )
+                voided_ids.append(int(r["id"]))
+
+            cur = conn.execute(
+                "INSERT INTO logger_bind"
+                " (box_code, logger_no, status, bound_at, unbound_at, void_reason, actor, created_at, updated_at)"
+                " VALUES (?, ?, '有效', ?, NULL, NULL, ?, ?, ?)",
+                (box_code, logger_no, ts, actor, ts, ts),
+            )
+            new_id = int(cur.lastrowid)
+            old_names = "、".join(str(r["logger_no"]) for r in olds) or "无"
+            conn.execute(
+                "INSERT INTO audit_trail(entity, entity_id, action, detail, actor, created_at)"
+                " VALUES (?,?,?,?,?,?)",
+                (
+                    "logger_bind",
+                    new_id,
+                    "rebind",
+                    f"复绑：箱 {box_code} 旧仪[{old_names}]废止 → 新仪[{logger_no}]有效；废止原因：{reason}",
+                    actor,
+                    ts,
+                ),
+            )
+            conn.execute("COMMIT")
+        except sqlite3.IntegrityError as e:
+            _rollback_quietly(conn)
+            # 唯一偏索引兜底：并发写席绕过了前置检查时仍须以业务拒因返回
+            raise ValueError("同一箱或同一仪号已有有效绑仪，复绑被拒") from e
+        except Exception:
+            _rollback_quietly(conn)
+            raise
+
+        new_row = conn.execute("SELECT * FROM logger_bind WHERE id=?", (new_id,)).fetchone()
+        voided_rows = [
+            conn.execute("SELECT * FROM logger_bind WHERE id=?", (i,)).fetchone()
+            for i in voided_ids
+        ]
+    return {
+        "item": _row(new_row),
+        "voided": [_row(r) for r in voided_rows],
+        "void_reason": reason,
+    }
 
 
 def create_item(payload: dict[str, Any], actor: str) -> dict[str, Any]:
@@ -32,6 +163,14 @@ def create_item(payload: dict[str, Any], actor: str) -> dict[str, Any]:
         raise ValueError("logger_no不能为空")
     if data.get("status") in (None, ""):
         raise ValueError("status不能为空")
+    if data.get("status") == "有效":
+        # 现有绑仪写口即复绑入口：不允许绕过废旧键再插第二套有效
+        return rebind(
+            str(data["box_code"]),
+            str(data["logger_no"]),
+            actor,
+            str(data.get("void_reason") or "") or None,
+        )["item"]
     data["actor"] = actor
     data["bound_at"] = now_iso()
     data["unbound_at"] = None
@@ -58,9 +197,37 @@ def update_status(item_id: int, status: str, actor: str) -> dict[str, Any]:
     old = get_item(item_id)
     if not old:
         raise ValueError("记录不存在")
+    ts = now_iso()
     with connect() as conn:
-        conn.execute("UPDATE logger_bind SET status=?, updated_at=? WHERE id=?", (status, now_iso(), item_id))
-        conn.commit()
+        conn.isolation_level = None
+        try:
+            conn.execute("BEGIN IMMEDIATE")
+            if status == "有效" and old.get("status") != "有效":
+                clash = conn.execute(
+                    "SELECT id, box_code, logger_no FROM logger_bind"
+                    " WHERE status='有效' AND id<>? AND (box_code=? OR logger_no=?)",
+                    (item_id, old["box_code"], old["logger_no"]),
+                ).fetchall()
+                if clash:
+                    raise ValueError("同一箱或同一仪号已有有效绑仪，禁止再置有效")
+            if status == "失效":
+                conn.execute(
+                    "UPDATE logger_bind SET status=?, unbound_at=COALESCE(unbound_at, ?), updated_at=?"
+                    " WHERE id=?",
+                    (status, ts, ts, item_id),
+                )
+            else:
+                conn.execute(
+                    "UPDATE logger_bind SET status=?, updated_at=? WHERE id=?",
+                    (status, ts, item_id),
+                )
+            conn.execute("COMMIT")
+        except sqlite3.IntegrityError as e:
+            _rollback_quietly(conn)
+            raise ValueError("同一箱或同一仪号已有有效绑仪，禁止再置有效") from e
+        except Exception:
+            _rollback_quietly(conn)
+            raise
     audit("logger_bind", item_id, "status", transition_note("logger_bind", str(old.get("status")), status), actor)
     item = get_item(item_id)
     if not item:
